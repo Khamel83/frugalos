@@ -9,6 +9,7 @@ from .health_monitor import BackendHealthMonitor, BackendHealth, HealthStatus
 from .load_balancer import BackendLoadBalancer, LoadBalancingStrategy
 from .failover_manager import FailoverManager, FailoverStrategy
 from .cost_tracker import BackendCostTracker, CostReport
+from .uhp_backend import UHPBackend, UHPConfigurationError, UHPTaskResult
 
 __all__ = [
     'BackendHealthMonitor',
@@ -20,4 +21,7 @@ __all__ = [
     'FailoverStrategy',
     'BackendCostTracker',
     'CostReport',
+    'UHPBackend',
+    'UHPConfigurationError',
+    'UHPTaskResult',
 ]

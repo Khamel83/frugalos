@@ -73,6 +73,37 @@ python run_hermes.py --host 0.0.0.0 --port 5000 --debug
 The web interface will be available at `http://localhost:5000`
 
 ## 📖 Usage
+### Selecting the UHP local backend
+
+Hermes uses direct Ollama execution by default. To route local jobs through a
+self-hosted HarnessRouter, select UHP explicitly and configure its connection:
+
+```yaml
+# hermes/config.yaml
+hermes:
+  local_backend: "uhp"
+backends:
+  uhp:
+    base_url: "http://localhost:8080"
+    harness: "hermes"
+    api_key: null
+    timeout: 300
+```
+
+The equivalent startup command is:
+
+```bash
+python run_hermes.py --local-backend uhp \
+  --uhp-base-url http://localhost:8080 --uhp-harness hermes
+```
+
+`UHP_BASE_URL`, `UHP_HARNESS`, `UHP_API_KEY`, and `UHP_TIMEOUT` can override
+the file settings. UHP selection is strict: Hermes exits with an actionable
+configuration error when the base URL or harness is missing/invalid; it never
+silently falls back to Ollama. UHP task streaming and cancellation are
+available through `LocalExecutionEngine.stream_idea` and
+`LocalExecutionEngine.cancel_idea`.
+
 
 ### 🆕 Local-First Router (NEW)
 

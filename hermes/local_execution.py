@@ -10,13 +10,14 @@ import tempfile
 import shutil
 import logging
 from pathlib import Path
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Iterator
 from dataclasses import dataclass
 
 from .config import Config
 from .database import Database
-
+from .backends.uhp_backend import UHPBackend, UHPConfigurationError
 logger = logging.getLogger(__name__)
+
 
 @dataclass
 class FrugalOSResult:
@@ -33,7 +34,7 @@ class FrugalOSResult:
     consensus_score: float = 0.0
 
 class LocalExecutionEngine:
-    """Local execution engine for AI tasks"""
+    """Local execution engine for AI tasks."""
 
     def __init__(self, config: Optional[Config] = None):
         self.config = config or Config()
@@ -41,9 +42,22 @@ class LocalExecutionEngine:
         self.hermes_config = self.config.get_local_execution_config()
         self.working_dir = Path(self.hermes_config.get('working_dir', 'out'))
         self.timeout = self.hermes_config.get('timeout', 300)
+        self.backend_name = str(self.hermes_config.get('backend', 'ollama')).lower()
+        self.uhp_backend = None
+
+        if self.backend_name == 'uhp':
+            self.uhp_backend = UHPBackend(self.hermes_config.get('uhp', {}))
+        elif self.backend_name not in {'ollama', 'local'}:
+            raise UHPConfigurationError(
+                f"Unknown local backend '{self.backend_name}'. "
+                "Use 'ollama' or explicitly configure 'uhp'."
+            )
 
     def test_local_execution(self) -> bool:
         """Test if local execution capabilities are available"""
+        if self.uhp_backend is not None:
+            return self.uhp_backend.test_connection()
+
         try:
             # Check if Ollama is running and models are available
             result = subprocess.run(
@@ -59,6 +73,9 @@ class LocalExecutionEngine:
 
     def get_available_models(self) -> List[str]:
         """Get list of available local models"""
+        if self.uhp_backend is not None:
+            return self.uhp_backend.get_available_models()
+
         try:
             result = subprocess.run(
                 ['ollama', 'list'],
@@ -106,6 +123,11 @@ class LocalExecutionEngine:
         Returns:
             Execution result
         """
+        if self.uhp_backend is not None:
+            return self._run_uhp_idea(
+                idea, job_id, context, schema, budget_cents, project, models
+            )
+
         start_time = __import__('time').time()
 
         try:
@@ -189,6 +211,81 @@ class LocalExecutionEngine:
                 execution_time_ms=int((__import__('time').time() - start_time) * 1000)
             )
 
+    def _run_uhp_idea(
+        self,
+        idea: str,
+        job_id: int,
+        context: Optional[str],
+        schema: Optional[str],
+        budget_cents: int,
+        project: Optional[str],
+        models: Optional[Dict[str, str]],
+    ) -> FrugalOSResult:
+        """Execute through UHP without touching the Ollama subprocess."""
+        start_time = __import__('time').time()
+        if not project:
+            project = f"hermes_job_{job_id}"
+
+        try:
+            project_dir = self.working_dir / project
+            project_dir.mkdir(parents=True, exist_ok=True)
+            context_content = None
+            if context and os.path.exists(context):
+                with open(context, 'r') as f:
+                    context_content = f.read()
+            model_to_use = models.get('text') if models else 'llama3.1:8b-instruct'
+            result = self.uhp_backend.execute_task(
+                idea,
+                job_id,
+                model_to_use,
+                context=context_content,
+                schema=schema,
+                budget_cents=budget_cents,
+                project=project,
+                options=models,
+            )
+            execution_time = int((__import__('time').time() - start_time) * 1000)
+            if not result.success:
+                return FrugalOSResult(
+                    success=False,
+                    job_id=str(job_id),
+                    error_message=result.error_message or "UHP execution failed",
+                    execution_time_ms=execution_time,
+                    backend_used='uhp',
+                    model_used=result.model_used or model_to_use,
+                )
+
+            if isinstance(result.result_data, str):
+                result_data = self._parse_local_output(result.result_data, project_dir)
+            elif isinstance(result.result_data, dict):
+                result_data = dict(result.result_data)
+            else:
+                result_data = {
+                    'raw_output': result.result_data,
+                    'response': str(result.result_data or ''),
+                }
+            result_data['backend'] = 'uhp'
+            result_data['model'] = result.model_used or model_to_use
+            return FrugalOSResult(
+                success=True,
+                job_id=str(job_id),
+                result_data=result_data,
+                execution_time_ms=result.execution_time_ms or execution_time,
+                backend_used='uhp',
+                model_used=result.model_used or model_to_use,
+                validation_passed=True,
+                consensus_score=1.0,
+            )
+        except Exception as e:
+            error_message = f"Unexpected error executing with UHP: {str(e)}"
+            logger.error(error_message, exc_info=True)
+            return FrugalOSResult(
+                success=False,
+                job_id=str(job_id),
+                error_message=error_message,
+                execution_time_ms=int((__import__('time').time() - start_time) * 1000),
+                backend_used='uhp',
+            )
     def _parse_local_output(self, stdout: str, project_dir: Path) -> Dict[str, Any]:
         """Parse local execution output to extract results and metadata"""
         result = {
@@ -228,6 +325,41 @@ class LocalExecutionEngine:
             logger.warning(f"Error parsing local output: {e}")
 
         return result
+
+    def stream_idea(
+        self,
+        idea: str,
+        job_id: int,
+        context: Optional[str] = None,
+        schema: Optional[str] = None,
+        budget_cents: int = 0,
+        project: Optional[str] = None,
+        models: Optional[Dict[str, str]] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        """Stream a task through the selected local execution backend."""
+        if self.uhp_backend is None:
+            raise NotImplementedError("Streaming is only available with the UHP local backend")
+        context_content = None
+        if context and os.path.exists(context):
+            with open(context, 'r') as f:
+                context_content = f.read()
+        model_to_use = models.get('text') if models else 'llama3.1:8b-instruct'
+        return self.uhp_backend.stream_task(
+            idea,
+            job_id,
+            model_to_use,
+            context=context_content,
+            schema=schema,
+            budget_cents=budget_cents,
+            project=project,
+            options=models,
+        )
+
+    def cancel_idea(self, job_id: int) -> bool:
+        """Cancel a task through the selected local execution backend."""
+        if self.uhp_backend is None:
+            return False
+        return self.uhp_backend.cancel_task(job_id)
 
     def _parse_local_error(self, stderr: str, stdout: str) -> str:
         """Parse local execution error output"""

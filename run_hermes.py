@@ -22,6 +22,13 @@ def main():
     parser.add_argument('--port', type=int, default=5000, help='Port to bind to')
     parser.add_argument('--debug', action='store_true', help='Enable debug mode')
     parser.add_argument('--config', help='Configuration file path')
+    parser.add_argument(
+        '--local-backend',
+        choices=['ollama', 'uhp'],
+        help='Local execution backend (default: config value, otherwise Ollama)'
+    )
+    parser.add_argument('--uhp-base-url', help='HarnessRouter URL when using UHP')
+    parser.add_argument('--uhp-harness', help='HarnessRouter harness name when using UHP')
     parser.add_argument('--log-level', default='INFO', choices=['DEBUG', 'INFO', 'WARNING', 'ERROR'],
                        help='Logging level')
     parser.add_argument('--init-db', action='store_true', help='Initialize database and exit')
@@ -34,6 +41,12 @@ def main():
     # Override config with command line arguments
     if args.debug:
         config.set('hermes.debug', True)
+    if args.local_backend:
+        config.set('hermes.local_backend', args.local_backend)
+    if args.uhp_base_url:
+        config.set('backends.uhp.base_url', args.uhp_base_url)
+    if args.uhp_harness:
+        config.set('backends.uhp.harness', args.uhp_harness)
     config.set('hermes.host', args.host)
     config.set('hermes.port', args.port)
 
@@ -60,9 +73,14 @@ def main():
     log_dir = Path(config.get('hermes.log_dir', 'logs'))
     log_dir.mkdir(exist_ok=True)
 
-    # Start job queue
-    from hermes.queue import JobQueue
-    queue = JobQueue(config)
+    # Start job queue. Explicit UHP configuration is validated here, before
+    # any task can be submitted.
+    from hermes.job_queue import JobQueue
+    from hermes.backends.uhp_backend import UHPConfigurationError
+    try:
+        queue = JobQueue(config)
+    except UHPConfigurationError as exc:
+        parser.error(str(exc))
     queue.start()
     logger.info("Job queue started")
 

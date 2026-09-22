@@ -19,7 +19,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hermes.config import Config
 from hermes.database import Database
 from hermes.local_execution import LocalExecutionEngine
-from hermes.queue import JobQueue
+from hermes.backends.uhp_backend import UHPConfigurationError, UHPTaskResult
+from hermes.job_queue import JobQueue
 from hermes.retry_system import RetryManager
 from hermes.error_handler import ErrorHandler
 from hermes.notifications import NotificationManager
@@ -135,11 +136,12 @@ class TestLocalExecution(unittest.TestCase):
         self.assertIsInstance(models, list)
         mock_run.assert_called_with(['ollama', 'list'], capture_output=True, text=True, timeout=10)
 
-    @patch('subprocess.run')
-    def test_execution_success(self, mock_run):
+    @patch('hermes.local_execution.subprocess.Popen')
+    def test_execution_success(self, mock_popen):
         """Test successful job execution"""
-        mock_run.return_value.returncode = 0
-        mock_run.return_value.stdout = "Task completed successfully"
+        process = mock_popen.return_value
+        process.returncode = 0
+        process.communicate.return_value = ("Task completed successfully", "")
 
         result = self.engine.run_idea("Test task", 1)
 
@@ -147,16 +149,65 @@ class TestLocalExecution(unittest.TestCase):
         self.assertEqual(result.job_id, "1")
         self.assertIsNotNone(result.result_data)
 
-    @patch('subprocess.run')
-    def test_execution_failure(self, mock_run):
+    @patch('hermes.local_execution.subprocess.Popen')
+    def test_execution_failure(self, mock_popen):
         """Test job execution failure"""
-        mock_run.return_value.returncode = 1
-        mock_run.return_value.stderr = "Execution failed"
+        process = mock_popen.return_value
+        process.returncode = 1
+        process.communicate.return_value = ("", "Execution failed")
 
         result = self.engine.run_idea("Test task", 1)
 
         self.assertFalse(result.success)
         self.assertIn("failed", result.error_message.lower())
+    @patch('hermes.local_execution.UHPBackend')
+    @patch('hermes.local_execution.subprocess.Popen')
+    def test_explicit_uhp_execution_never_invokes_ollama(self, mock_popen, mock_backend_class):
+        """Explicit UHP selection delegates the whole task to UHP."""
+        self.config.set('hermes.local_backend', 'uhp')
+        self.config.set('backends.uhp', {
+            'base_url': 'http://router.test',
+            'harness': 'hermes',
+            'timeout': 30,
+        })
+        mock_backend = mock_backend_class.return_value
+        mock_backend.execute_task.return_value = UHPTaskResult(
+            success=True, result_data={'answer': 'done'}, model_used='router-model'
+        )
+
+        result = LocalExecutionEngine(self.config).run_idea('Test task', 1)
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.backend_used, 'uhp')
+        mock_backend.execute_task.assert_called_once()
+        mock_popen.assert_not_called()
+
+    def test_invalid_uhp_configuration_fails_at_startup(self):
+        """Missing UHP settings fail before an engine can submit work."""
+        self.config.set('hermes.local_backend', 'uhp')
+        self.config.set('backends.uhp', {})
+
+        with self.assertRaisesRegex(UHPConfigurationError, 'base_url.*harness'):
+            LocalExecutionEngine(self.config)
+
+    @patch('hermes.local_execution.UHPBackend')
+    def test_uhp_streaming_and_cancellation_use_local_entrypoints(self, mock_backend_class):
+        """Local execution streaming and cancellation delegate to UHP."""
+        self.config.set('hermes.local_backend', 'uhp')
+        self.config.set('backends.uhp', {
+            'base_url': 'http://router.test',
+            'harness': 'hermes',
+        })
+        mock_backend = mock_backend_class.return_value
+        mock_backend.stream_task.return_value = iter([{'type': 'token', 'data': 'ok'}])
+        mock_backend.cancel_task.return_value = True
+        engine = LocalExecutionEngine(self.config)
+
+        self.assertEqual(list(engine.stream_idea('Test task', 1)), [{'type': 'token', 'data': 'ok'}])
+        self.assertTrue(engine.cancel_idea(1))
+        mock_backend.stream_task.assert_called_once()
+        mock_backend.cancel_task.assert_called_once_with(1)
+
 
 class TestRetrySystem(unittest.TestCase):
     """Test retry system"""

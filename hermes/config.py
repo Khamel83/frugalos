@@ -28,9 +28,17 @@ class Config:
 
         # Override with environment variables
         env_overrides = {
-            'hermes.debug': os.getenv('HERMES_DEBUG', 'false').lower() == 'true',
-            'hermes.host': os.getenv('HERMES_HOST', '0.0.0.0'),
-            'hermes.port': int(os.getenv('HERMES_PORT', '5000')),
+            'hermes.debug': (
+                os.getenv('HERMES_DEBUG').lower() == 'true'
+                if os.getenv('HERMES_DEBUG') is not None
+                else None
+            ),
+            'hermes.host': os.getenv('HERMES_HOST'),
+            'hermes.port': (
+                int(os.getenv('HERMES_PORT'))
+                if os.getenv('HERMES_PORT') is not None
+                else None
+            ),
             'hermes.secret_key': os.getenv('HERMES_SECRET_KEY'),
             'database.path': os.getenv('HERMES_DB_PATH', 'hermes.db'),
             'tailscale.api_key': os.getenv('TAILSCALE_API_KEY'),
@@ -38,9 +46,20 @@ class Config:
             'talos.endpoint': os.getenv('TALOS_ENDPOINT'),
             'hermes.allow_remote': os.getenv('HERMES_ALLOW_REMOTE', '0') == '1',
             'hermes.timeout': int(os.getenv('HERMES_TIMEOUT', '300')),
+            'hermes.local_backend': os.getenv('HERMES_LOCAL_BACKEND'),
             'metalearning.enabled': os.getenv('HERMES_METALEARNING_ENABLED', 'true').lower() == 'true',
             'metalearning.max_questions': int(os.getenv('HERMES_METALEARNING_MAX_QUESTIONS', '3')),
         }
+
+        uhp_env_overrides = {
+            'base_url': os.getenv('UHP_BASE_URL'),
+            'harness': os.getenv('UHP_HARNESS'),
+            'api_key': os.getenv('UHP_API_KEY'),
+            'timeout': os.getenv('UHP_TIMEOUT'),
+        }
+        for key, value in uhp_env_overrides.items():
+            if value is not None:
+                self.set(f'backends.uhp.{key}', value)
 
         for key, value in env_overrides.items():
             if value is not None:
@@ -100,14 +119,20 @@ class Config:
 
     def get_local_execution_config(self) -> Dict[str, Any]:
         """Get local execution configuration"""
+        uhp_config = dict(self.get('backends.uhp', {}) or {})
         return {
+            'backend': self.get(
+                'hermes.local_backend',
+                self.get('local_execution.backend', 'ollama')
+            ),
             'allow_remote': self.get('hermes.allow_remote', False),
             'timeout': self.get('hermes.timeout', 300),
             'working_dir': self.get('hermes.working_dir', 'out'),
             'models': {
                 'text': self.get('hermes.models.text', 'llama3.1:8b-instruct'),
                 'code': self.get('hermes.models.code', 'qwen2.5-coder:7b')
-            }
+            },
+            'uhp': uhp_config
         }
 
     def get_metalearning_config(self) -> Dict[str, Any]:

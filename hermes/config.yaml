@@ -9,8 +9,11 @@ hermes:
   secret_key: "change-this-in-production"
   log_dir: "logs"
   allow_remote: false  # Enable remote execution (Talos) when true
+  local_backend: "ollama"  # Set to "uhp" to use HarnessRouter
   timeout: 300  # Default job timeout in seconds
   working_dir: "out"  # Local execution working directory
+
+  # UHP selection is explicit; UHP settings are configured below under backends.uhp.
 
   # Model Configuration
   models:
@@ -137,6 +140,14 @@ backends:
     config:
       timeout: 300
       max_tokens: 4096
+
+  # Explicit UHP backend. Do not select it until these settings are valid.
+  uhp:
+    type: "uhp"
+    base_url: "http://localhost:8080"
+    harness: "hermes"
+    api_key: null
+    timeout: 300
 
 # Logging Configuration
 logging:
