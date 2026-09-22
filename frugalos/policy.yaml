@@ -46,3 +46,13 @@ prompts:
   # Task-specific templates (Phase 6)
   task_classification_enabled: true
   fallback_template: "1.0"
+
+# Copilot host tools are opt-in.  The runner must provide a concrete workspace
+# root and an explicit job tool/path allowlist before enabling this tier.
+copilot:
+  enabled: false
+  host_tools:
+    allowed_tools: []
+    allow_mutations: false
+  workspace:
+    allowed_paths: []

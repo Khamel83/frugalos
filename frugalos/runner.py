@@ -1,8 +1,9 @@
 from __future__ import annotations
 import json, os, time, hashlib
 from pathlib import Path
-from typing import Optional, Dict, Any, List
+from typing import Iterable, Optional, Dict, Any, List
 import yaml
+from .host_tools import HostToolExecutor, HostToolPolicy, WorkspacePolicyError
 from .local.ollama_adapter import generate_once
 from .validators.schema import is_schema_valid, try_parse_json
 from .validators.consensus import majority_vote
@@ -10,6 +11,39 @@ from .oracle.update import load_routing_table
 from .ledger import Receipts
 from .prompts import create_template_manager_from_config
 
+
+def _configure_host_tools(
+    policy: dict[str, Any],
+    *,
+    host_tools: HostToolExecutor | None,
+    workspace: str | os.PathLike[str] | None,
+    job_allowed_tools: Iterable[str] | None,
+) -> HostToolExecutor | None:
+    if host_tools is not None:
+        return host_tools
+
+    copilot = policy.get("copilot", {})
+    if not isinstance(copilot, dict) or not copilot.get("enabled", False):
+        return None
+    if workspace is None:
+        raise WorkspacePolicyError("enabled Copilot host tools require an explicit workspace")
+    if job_allowed_tools is None:
+        raise WorkspacePolicyError("enabled Copilot host tools require an explicit job tool allowlist")
+    host_policy = HostToolPolicy.from_mapping(copilot, workspace=workspace)
+    return HostToolExecutor(host_policy, job_allowed_tools=job_allowed_tools)
+
+
+def _write_receipt(
+    receipts: Receipts,
+    receipt_path: Path,
+    host_tools: HostToolExecutor | None,
+) -> dict[str, Any] | None:
+    metadata = host_tools.audit_metadata() if host_tools is not None else None
+    payload = receipts.last()
+    if metadata is not None:
+        payload["host_tools"] = metadata
+    receipt_path.write_text(json.dumps(payload, indent=2))
+    return metadata
 def _hash_sig(s: str) -> str:
     return hashlib.sha1(s.encode()).hexdigest()[:10]
 
@@ -20,9 +54,18 @@ def k_sample(prompt: str, model_cfg: dict, k: int) -> list[str]:
     return outs
 
 def run_job(goal: str, project: str, context_path: Optional[str], schema_path: Optional[str],
-            budget_cents: int, outdir: Path, policy_yaml: str) -> dict:
+            budget_cents: int, outdir: Path, policy_yaml: str,
+            *, host_tools: HostToolExecutor | None = None,
+            workspace: str | os.PathLike[str] | None = None,
+            job_allowed_tools: Iterable[str] | None = None) -> dict:
     start = time.time()
     policy = yaml.safe_load(policy_yaml)
+    host_tools = _configure_host_tools(
+        policy,
+        host_tools=host_tools,
+        workspace=workspace,
+        job_allowed_tools=job_allowed_tools,
+    )
     route_cfg = policy["routing"]
     k = int(route_cfg.get("k_samples", 3))
     threshold = float(route_cfg.get("consensus_threshold", 0.67))
@@ -73,8 +116,13 @@ def run_job(goal: str, project: str, context_path: Optional[str], schema_path: O
                  tier="T1", model_path=m1["name"], why="ok_local",
                  template_version=template_version, validation_errors="", consensus_votes=consensus_votes)
         receipt_path = outdir / "receipt.json"
-        receipt_path.write_text(json.dumps(rec.last(), indent=2))
-        return {"summary":"local success","artifact_path":str(artifact_path),"receipt_path":str(receipt_path)}
+        host_metadata = _write_receipt(rec, receipt_path, host_tools)
+        return {
+            "summary": "local success",
+            "artifact_path": str(artifact_path),
+            "receipt_path": str(receipt_path),
+            "host_tools": host_metadata,
+        }
 
     # Local retry once (semantic compression will be added in Phase 5)
     prompt2 = prompt[:3000]  # Simple truncation for now
@@ -100,7 +148,7 @@ def run_job(goal: str, project: str, context_path: Optional[str], schema_path: O
                  template_version=template_version, validation_errors=",".join(retry_validation_errors),
                  consensus_votes=retry_consensus_votes)
         receipt_path = outdir / "receipt.json"
-        receipt_path.write_text(json.dumps(rec.last(), indent=2))
+        host_metadata = _write_receipt(rec, receipt_path, host_tools)
 
         # Save successful example for few-shot learning (Phase 4)
         quality_score = agree2  # Use consensus agreement as quality metric
@@ -114,7 +162,12 @@ def run_job(goal: str, project: str, context_path: Optional[str], schema_path: O
             consensus_agreement=agree2
         )
 
-        return {"summary":"local retry success","artifact_path":str(artifact_path),"receipt_path":str(receipt_path)}
+        return {
+            "summary": "local retry success",
+            "artifact_path": str(artifact_path),
+            "receipt_path": str(receipt_path),
+            "host_tools": host_metadata,
+        }
 
     # Consider remote escalation only if budget > 0 and allowed
     if int(budget_cents) > 0 and os.getenv("FRUGAL_ALLOW_REMOTE","0") == "1":
@@ -133,15 +186,26 @@ def run_job(goal: str, project: str, context_path: Optional[str], schema_path: O
         rec.save(job_id=outdir.name, cost_cents=0, latency_s=round(time.time()-start,2),
                  tier="T1→T2?", model_path=suggestion, why="escalation_suggested")
         receipt_path = outdir / "receipt.json"
-        receipt_path.write_text(json.dumps(rec.last(), indent=2))
-        return {"summary":"suggest escalation", "artifact_path":str(artifact_path), "receipt_path":str(receipt_path)}
+        host_metadata = _write_receipt(rec, receipt_path, host_tools)
+        return {
+            "summary": "suggest escalation",
+            "artifact_path": str(artifact_path),
+            "receipt_path": str(receipt_path),
+            "host_tools": host_metadata,
+        }
 
     # Otherwise return best local attempt with explicit failure reasons
     artifact_path = outdir / "result.txt"
     artifact_path.write_text(winner2 if winner2 else outs2[0])
     rec = Receipts(project)
+    reasons = validation_errors + retry_validation_errors
     rec.save(job_id=outdir.name, cost_cents=0, latency_s=round(time.time()-start,2),
              tier="T1", model_path=m1["name"], why="local_limit:" + ",".join(reasons))
     receipt_path = outdir / "receipt.json"
-    receipt_path.write_text(json.dumps(rec.last(), indent=2))
-    return {"summary":"local limit reached", "artifact_path":str(artifact_path), "receipt_path":str(receipt_path)}
+    host_metadata = _write_receipt(rec, receipt_path, host_tools)
+    return {
+        "summary": "local limit reached",
+        "artifact_path": str(artifact_path),
+        "receipt_path": str(receipt_path),
+        "host_tools": host_metadata,
+    }
