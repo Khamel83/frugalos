@@ -9,6 +9,18 @@ from .health_monitor import BackendHealthMonitor, BackendHealth, HealthStatus
 from .load_balancer import BackendLoadBalancer, LoadBalancingStrategy
 from .failover_manager import FailoverManager, FailoverStrategy
 from .cost_tracker import BackendCostTracker, CostReport
+from .uhp_client import (
+    UHPClient,
+    UHPConfig,
+    UHPResponse,
+    UHPError,
+    UHPTransportError,
+    UHPHTTPError,
+    UHPResponseError,
+    UHPMalformedResponseError,
+    UHPRemoteError,
+    UHPErrorFrame,
+)
 
 __all__ = [
     'BackendHealthMonitor',
@@ -20,4 +32,14 @@ __all__ = [
     'FailoverStrategy',
     'BackendCostTracker',
     'CostReport',
+    'UHPClient',
+    'UHPConfig',
+    'UHPResponse',
+    'UHPError',
+    'UHPTransportError',
+    'UHPHTTPError',
+    'UHPResponseError',
+    'UHPMalformedResponseError',
+    'UHPRemoteError',
+    'UHPErrorFrame',
 ]

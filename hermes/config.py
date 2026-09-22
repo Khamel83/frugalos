@@ -4,8 +4,25 @@ Handles environment variables and configuration settings
 """
 
 import os
+import json
 import yaml
 from typing import Dict, Any, Optional
+
+
+def _uhp_headers_from_environment() -> Optional[Dict[str, str]]:
+    """Parse optional UHP request headers supplied as a JSON object."""
+    raw_headers = (
+        os.getenv("HERMES_UHP_HEADERS")
+        or os.getenv("HERMES_HARNESSROUTER_HEADERS")
+        or os.getenv("HARNESSROUTER_HEADERS")
+    )
+    if not raw_headers:
+        return None
+
+    headers = json.loads(raw_headers)
+    if not isinstance(headers, dict):
+        raise ValueError("UHP headers must be configured as a JSON object")
+    return {str(key): str(value) for key, value in headers.items()}
 
 class Config:
     """Configuration manager for Hermes application"""
@@ -40,6 +57,45 @@ class Config:
             'hermes.timeout': int(os.getenv('HERMES_TIMEOUT', '300')),
             'metalearning.enabled': os.getenv('HERMES_METALEARNING_ENABLED', 'true').lower() == 'true',
             'metalearning.max_questions': int(os.getenv('HERMES_METALEARNING_MAX_QUESTIONS', '3')),
+            'uhp.base_url': (
+                os.getenv('HERMES_UHP_BASE_URL')
+                or os.getenv('HERMES_HARNESSROUTER_BASE_URL')
+                or os.getenv('HARNESSROUTER_BASE_URL')
+            ),
+            'uhp.auth_token': (
+                os.getenv('HERMES_UHP_AUTH_TOKEN')
+                or os.getenv('HERMES_HARNESSROUTER_AUTH_TOKEN')
+                or os.getenv('HERMES_HARNESSROUTER_API_KEY')
+                or os.getenv('HARNESSROUTER_AUTH_TOKEN')
+                or os.getenv('HARNESSROUTER_API_KEY')
+            ),
+            'uhp.connect_timeout': (
+                float(
+                    os.getenv('HERMES_UHP_CONNECT_TIMEOUT')
+                    or os.getenv('HERMES_HARNESSROUTER_CONNECT_TIMEOUT')
+                    or os.getenv('HARNESSROUTER_CONNECT_TIMEOUT')
+                )
+                if (
+                    os.getenv('HERMES_UHP_CONNECT_TIMEOUT')
+                    or os.getenv('HERMES_HARNESSROUTER_CONNECT_TIMEOUT')
+                    or os.getenv('HARNESSROUTER_CONNECT_TIMEOUT')
+                )
+                else None
+            ),
+            'uhp.read_timeout': (
+                float(
+                    os.getenv('HERMES_UHP_READ_TIMEOUT')
+                    or os.getenv('HERMES_HARNESSROUTER_READ_TIMEOUT')
+                    or os.getenv('HARNESSROUTER_READ_TIMEOUT')
+                )
+                if (
+                    os.getenv('HERMES_UHP_READ_TIMEOUT')
+                    or os.getenv('HERMES_HARNESSROUTER_READ_TIMEOUT')
+                    or os.getenv('HARNESSROUTER_READ_TIMEOUT')
+                )
+                else None
+            ),
+            'uhp.headers': _uhp_headers_from_environment(),
         }
 
         for key, value in env_overrides.items():
@@ -109,6 +165,41 @@ class Config:
                 'code': self.get('hermes.models.code', 'qwen2.5-coder:7b')
             }
         }
+    def get_uhp_config(self) -> Dict[str, Any]:
+        """Get HarnessRouter UHP client configuration."""
+        backend_config = self.get('backends.harnessrouter', {}) or {}
+        legacy_config = self.get('harnessrouter', {}) or {}
+        configured_headers = (
+            self.get('uhp.headers')
+            or backend_config.get('headers')
+            or legacy_config.get('headers')
+            or {}
+        )
+        return {
+            'base_url': (
+                self.get('uhp.base_url')
+                or backend_config.get('base_url')
+                or legacy_config.get('base_url')
+                or 'http://localhost:3000'
+            ),
+            'auth_token': (
+                self.get('uhp.auth_token')
+                or backend_config.get('auth_token')
+                or legacy_config.get('auth_token')
+            ),
+            'connect_timeout': (
+                self.get('uhp.connect_timeout')
+                if self.get('uhp.connect_timeout') is not None
+                else backend_config.get('connect_timeout', legacy_config.get('connect_timeout', 5.0))
+            ),
+            'read_timeout': (
+                self.get('uhp.read_timeout')
+                if self.get('uhp.read_timeout') is not None
+                else backend_config.get('read_timeout', legacy_config.get('read_timeout', 300.0))
+            ),
+            'headers': dict(configured_headers),
+        }
+
 
     def get_metalearning_config(self) -> Dict[str, Any]:
         """Get meta-learning configuration"""

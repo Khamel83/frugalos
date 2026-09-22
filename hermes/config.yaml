@@ -35,6 +35,14 @@ talos:
   endpoint: null  # e.g., "http://100.100.100.100:8080"
   timeout: 300
 
+# HarnessRouter Unified Harness Protocol configuration
+uhp:
+  base_url: "http://localhost:3000"
+  auth_token: null
+  connect_timeout: 5.0
+  read_timeout: 300.0
+  headers: {}
+
 # Meta-Learning Configuration
 metalearning:
   enabled: true
