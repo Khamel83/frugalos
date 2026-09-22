@@ -18,6 +18,8 @@ def run(
     context: str | None = typer.Option(None, "--context", help="Path to file/folder"),
     schema: str | None = typer.Option(None, "--schema", help="JSON schema path"),
     budget_cents: int = typer.Option(0, "--budget-cents", min=0),
+    backend: str | None = typer.Option(None, "--backend", help="Execution backend: local or copilot"),
+    agentic: bool = typer.Option(False, "--agentic", help="Require an agentic remote backend"),
 ):
     """Run a single job under Suit Mode or with pennies if allowed."""
     update_oracle_if_needed()
@@ -36,6 +38,8 @@ def run(
         budget_cents=budget_cents,
         outdir=outdir,
         policy_yaml=policy,
+        backend=backend,
+        agentic_job=agentic,
     )
     print(f"[bold green]Result:[/bold green] {result['summary']}")
     print(f"[dim]Artifact:[/dim] {result['artifact_path']}")
