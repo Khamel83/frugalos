@@ -266,18 +266,15 @@ class PromptTemplateManager:
         self.cache.clear()
 
 def create_template_manager_from_config(config_path: str) -> PromptTemplateManager:
-    """Create template manager from configuration file.
-
-    Args:
-        config_path: Path to policy.yaml configuration
-
-    Returns:
-        Configured PromptTemplateManager instance
-    """
-    with open(config_path, "r") as f:
-        config = yaml.safe_load(f)
-
+    """Create a template manager from a path or YAML configuration text."""
+    try:
+        if "\n" in config_path or config_path.lstrip().startswith(("models:", "routing:")):
+            config = yaml.safe_load(config_path)
+        else:
+            with open(config_path, "r") as f:
+                config = yaml.safe_load(f)
+    except (OSError, TypeError):
+        config = yaml.safe_load(config_path)
     prompts_config = config.get("prompts", {})
     cache_ttl = prompts_config.get("template_cache_ttl_seconds", 3600)
-
     return PromptTemplateManager(cache_ttl_seconds=cache_ttl)

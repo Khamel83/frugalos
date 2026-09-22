@@ -34,6 +34,11 @@ def migrate_receipts_db():
         print("Adding consensus_votes column...")
         cursor.execute("ALTER TABLE receipts ADD COLUMN consensus_votes TEXT")
 
+    for name in ("validation_outcome", "tool_edit_outcome", "session_id", "usage_json", "metadata_json"):
+        if name not in columns:
+            print(f"Adding {name} column...")
+            cursor.execute(f"ALTER TABLE receipts ADD COLUMN {name} TEXT")
+
     # Create new tables for prompt optimization
     print("Creating prompt_templates table...")
     cursor.execute("""

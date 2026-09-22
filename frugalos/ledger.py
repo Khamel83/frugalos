@@ -11,8 +11,24 @@ def _ensure():
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ts INTEGER, project TEXT, job_id TEXT, cost_cents INTEGER, latency_s REAL,
         tier TEXT, model_path TEXT, why TEXT, template_version TEXT DEFAULT '1.0',
-        validation_errors TEXT, consensus_votes TEXT
+        validation_errors TEXT, consensus_votes TEXT,
+        validation_outcome TEXT, tool_edit_outcome TEXT, session_id TEXT,
+        usage_json TEXT, metadata_json TEXT
     )""")
+    columns = {row[1] for row in con.execute("PRAGMA table_info(receipts)")}
+    additions = {
+        "template_version": "TEXT DEFAULT '1.0'",
+        "validation_errors": "TEXT",
+        "consensus_votes": "TEXT",
+        "validation_outcome": "TEXT",
+        "tool_edit_outcome": "TEXT",
+        "session_id": "TEXT",
+        "usage_json": "TEXT",
+        "metadata_json": "TEXT",
+    }
+    for name, definition in additions.items():
+        if name not in columns:
+            con.execute(f"ALTER TABLE receipts ADD COLUMN {name} {definition}")
 
     # Create optimization tables
     con.execute("""CREATE TABLE IF NOT EXISTS prompt_templates (
@@ -53,31 +69,46 @@ class Receipts:
         self.project = project
         self.con = _ensure()
 
-    def save(self, job_id: str, cost_cents: int, latency_s: float, tier: str, model_path: str, why: str,
-              template_version: str = "1.0", validation_errors: str = "", consensus_votes: str = ""):
-        self.con.execute("""INSERT INTO receipts(ts,project,job_id,cost_cents,latency_s,tier,model_path,why,template_version,validation_errors,consensus_votes)
-                           VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+    def save(self, job_id: str, cost_cents: int | None, latency_s: float, tier: str, model_path: str, why: str,
+             template_version: str = "1.0", validation_errors: str = "", consensus_votes: str = "",
+             validation_outcome: str = "", tool_edit_outcome: str = "", session_id: str = "",
+             usage: dict | None = None, metadata: dict | None = None):
+        self.con.execute("""INSERT INTO receipts(
+            ts,project,job_id,cost_cents,latency_s,tier,model_path,why,template_version,
+            validation_errors,consensus_votes,validation_outcome,tool_edit_outcome,
+            session_id,usage_json,metadata_json
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                          (int(time.time()), self.project, job_id, cost_cents, float(latency_s), tier, model_path, why,
-                          template_version, validation_errors, consensus_votes))
+                          template_version, validation_errors, consensus_votes, validation_outcome,
+                          tool_edit_outcome, session_id, json.dumps(usage or {}, sort_keys=True),
+                          json.dumps(metadata or {}, sort_keys=True)))
         self.con.commit()
 
     def last(self):
-        cur = self.con.execute("SELECT ts,project,job_id,cost_cents,latency_s,tier,model_path,why FROM receipts ORDER BY id DESC LIMIT 1")
+        cur = self.con.execute("""SELECT ts,project,job_id,cost_cents,latency_s,tier,model_path,why,
+                                  validation_errors,consensus_votes,validation_outcome,
+                                  tool_edit_outcome,session_id,usage_json,metadata_json
+                                  FROM receipts ORDER BY id DESC LIMIT 1""")
         row = cur.fetchone()
         if not row: return {}
-        keys = ["when","project","job_id","cost_cents","latency_s","tier","model_path","why"]
+        keys = ["when","project","job_id","cost_cents","latency_s","tier","model_path","why",
+                "validation_errors","consensus_votes","validation_outcome",
+                "tool_edit_outcome","session_id","usage_json","metadata_json"]
         d = dict(zip(keys, row))
         d["when"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(d["when"]))
         return d
 
     def tail(self, n: int=50):
-        cur = self.con.execute("SELECT ts,job_id,cost_cents,latency_s,tier,model_path,why FROM receipts WHERE project=? ORDER BY id DESC LIMIT ?",
+        cur = self.con.execute("""SELECT ts,job_id,cost_cents,latency_s,tier,model_path,why,
+                                  validation_outcome,tool_edit_outcome,session_id
+                                  FROM receipts WHERE project=? ORDER BY id DESC LIMIT ?""",
                                (self.project, n))
         rows = []
         for row in cur.fetchall():
             d = {"when": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row[0])),
                  "job_id": row[1], "cost_cents": row[2], "latency_s": row[3], "tier": row[4],
-                 "model_path": row[5], "why": row[6]}
+                 "model_path": row[5], "why": row[6], "validation_outcome": row[7],
+                 "tool_edit_outcome": row[8], "session_id": row[9]}
             rows.append(d)
         return rows
 
