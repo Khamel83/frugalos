@@ -36,6 +36,10 @@ class Config:
             'tailscale.api_key': os.getenv('TAILSCALE_API_KEY'),
             'tailscale.network': os.getenv('TAILSCALE_NETWORK'),
             'talos.endpoint': os.getenv('TALOS_ENDPOINT'),
+            'backends.uhp.endpoint': (
+                os.getenv('UHP_ENDPOINT') or
+                os.getenv('HARNESS_ROUTER_ENDPOINT')
+            ),
             'hermes.allow_remote': os.getenv('HERMES_ALLOW_REMOTE', '0') == '1',
             'hermes.timeout': int(os.getenv('HERMES_TIMEOUT', '300')),
             'metalearning.enabled': os.getenv('HERMES_METALEARNING_ENABLED', 'true').lower() == 'true',

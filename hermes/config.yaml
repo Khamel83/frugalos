@@ -138,6 +138,14 @@ backends:
       timeout: 300
       max_tokens: 4096
 
+  # Universal Harness Protocol backend (HarnessRouter)
+  uhp:
+    type: "uhp"
+    endpoint: null  # Set UHP_ENDPOINT or HARNESS_ROUTER_ENDPOINT
+    health_path: "/health"
+    status: "active"
+    priority: 2
+
 # Logging Configuration
 logging:
   level: "INFO"

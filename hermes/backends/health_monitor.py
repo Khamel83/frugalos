@@ -7,6 +7,8 @@ import logging
 import time
 import threading
 from typing import Dict, Any, List, Optional
+import requests
+
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
@@ -44,7 +46,7 @@ class BackendHealthMonitor:
 
     def __init__(self, config: Optional[Config] = None):
         self.config = config or Config()
-        self.db = Database()
+        self.db = Database(self.config)
         self.logger = get_logger('health_monitor')
 
         # Health check configuration
@@ -64,36 +66,97 @@ class BackendHealthMonitor:
         # Load initial backend list
         self._load_backends()
 
+    def _register_backend(
+        self,
+        backend_name: str,
+        backend_type: str,
+        endpoint: Optional[str] = None
+    ):
+        """Register a backend in the existing health state structures."""
+        if backend_name in self._health_state:
+            return
+
+        metadata = {'type': str(backend_type).lower()}
+        if endpoint:
+            metadata['endpoint'] = endpoint
+        backend_config = self.config.get(f'backends.{backend_name}', {})
+        if isinstance(backend_config, dict):
+            for key in ('health_path', 'health_endpoint'):
+                if backend_config.get(key):
+                    metadata[key] = backend_config[key]
+
+        self._health_state[backend_name] = BackendHealth(
+            backend_name=backend_name,
+            status=HealthStatus.UNKNOWN,
+            response_time_ms=0.0,
+            success_rate=1.0,
+            error_count=0,
+            last_check=datetime.now(),
+            consecutive_failures=0,
+            uptime_percentage=0.0,
+            metadata=metadata
+        )
+        self._response_times[backend_name] = deque(maxlen=100)
+        self._check_history[backend_name] = deque(maxlen=100)
+
     def _load_backends(self):
-        """Load configured backends"""
+        """Load database backends and configured UHP endpoints."""
         try:
             with self.db.get_connection() as conn:
                 cursor = conn.execute("""
-                    SELECT name, type, status FROM backends
+                    SELECT name, type, status, endpoint FROM backends
                     WHERE status = 'active'
                 """)
 
                 for row in cursor.fetchall():
-                    backend_name = row['name']
-                    if backend_name not in self._health_state:
-                        self._health_state[backend_name] = BackendHealth(
-                            backend_name=backend_name,
-                            status=HealthStatus.UNKNOWN,
-                            response_time_ms=0.0,
-                            success_rate=1.0,
-                            error_count=0,
-                            last_check=datetime.now(),
-                            consecutive_failures=0,
-                            uptime_percentage=0.0,
-                            metadata={'type': row['type']}
-                        )
-                        self._response_times[backend_name] = deque(maxlen=100)
-                        self._check_history[backend_name] = deque(maxlen=100)
+                    try:
+                        endpoint = row['endpoint']
+                    except (IndexError, KeyError, TypeError):
+                        endpoint = None
+                    self._register_backend(row['name'], row['type'], endpoint)
+
+            # UHP is configured outside the legacy backend table so a
+            # HarnessRouter can be monitored without submitting a task.
+            for backend_name, backend_config in (self.config.get('backends', {}) or {}).items():
+                if not isinstance(backend_config, dict):
+                    continue
+                backend_type = str(
+                    backend_config.get(
+                        'type',
+                        'uhp' if backend_name in ('uhp', 'harnessrouter', 'harness_router') else ''
+                    )
+                ).lower()
+                if backend_type not in ('uhp', 'harnessrouter', 'harness_router'):
+                    continue
+                if backend_config.get('status', 'active') == 'inactive':
+                    continue
+                self._register_backend(
+                    backend_name,
+                    backend_type,
+                    backend_config.get('endpoint')
+                )
 
             self.logger.info(f"Loaded {len(self._health_state)} backends for monitoring")
 
         except Exception as e:
             self.logger.error(f"Error loading backends: {e}")
+            # A database failure must not hide a configured UHP endpoint.
+            for backend_name, backend_config in (self.config.get('backends', {}) or {}).items():
+                if not isinstance(backend_config, dict):
+                    continue
+                backend_type = str(
+                    backend_config.get(
+                        'type',
+                        'uhp' if backend_name in ('uhp', 'harnessrouter', 'harness_router') else ''
+                    )
+                ).lower()
+                if backend_type not in ('uhp', 'harnessrouter', 'harness_router'):
+                    continue
+                self._register_backend(
+                    backend_name,
+                    backend_type,
+                    backend_config.get('endpoint')
+                )
 
     def start_monitoring(self):
         """Start background health monitoring"""
@@ -159,7 +222,12 @@ class BackendHealthMonitor:
                 health.consecutive_failures += 1
                 health.error_count += 1
 
-                if health.consecutive_failures >= self.failure_threshold:
+                # An unavailable HarnessRouter is immediately unhealthy. The
+                # legacy backends retain their existing failure-threshold
+                # behavior.
+                if health.metadata.get('type') in ('uhp', 'harnessrouter', 'harness_router'):
+                    health.status = HealthStatus.UNHEALTHY
+                elif health.consecutive_failures >= self.failure_threshold:
                     health.status = HealthStatus.UNHEALTHY
                 else:
                     health.status = HealthStatus.DEGRADED
@@ -187,28 +255,75 @@ class BackendHealthMonitor:
 
     def _perform_health_check(self, backend_name: str, backend_type: str) -> bool:
         """
-        Perform actual health check on backend
+        Perform actual health check on backend.
 
-        Args:
-            backend_name: Name of backend
-            backend_type: Type of backend (ollama, openrouter, etc.)
-
-        Returns:
-            True if healthy, False otherwise
+        UHP checks only the HarnessRouter availability endpoint. It never
+        submits a task or invokes an execution endpoint.
         """
         try:
+            backend_type = (backend_type or '').lower()
+            if backend_type in ('uhp', 'harnessrouter', 'harness_router') or \
+                    backend_name.lower().startswith(('uhp:', 'harnessrouter:')):
+                return self._check_uhp_health(backend_name)
             if backend_name.startswith('ollama:'):
-                # Check Ollama availability
                 return self._check_ollama_health(backend_name)
             elif backend_name.startswith('openrouter:'):
-                # Check OpenRouter availability
                 return self._check_openrouter_health(backend_name)
             else:
-                # Generic health check - just check if backend is in database
                 return True
 
         except Exception as e:
             self.logger.error(f"Health check failed for {backend_name}: {e}")
+            return False
+
+    def _check_uhp_health(self, backend_name: str) -> bool:
+        """Probe HarnessRouter availability without creating a UHP task."""
+        health = self._health_state.get(backend_name)
+        metadata = health.metadata if health else {}
+        endpoint = metadata.get('endpoint') or self.config.get(
+            f'backends.{backend_name}.endpoint'
+        )
+        health_endpoint = metadata.get('health_endpoint')
+        health_path = metadata.get('health_path', '/health')
+
+        if not endpoint and not health_endpoint:
+            metadata.update({
+                'availability': 'unavailable',
+                'health_check_error': 'UHP endpoint is not configured'
+            })
+            return False
+
+        if health_endpoint:
+            url = health_endpoint
+        elif endpoint.rstrip('/').endswith(health_path.rstrip('/')):
+            url = endpoint
+        else:
+            url = endpoint.rstrip('/') + '/' + health_path.lstrip('/')
+        metadata['health_check_url'] = url
+        try:
+            response = requests.get(url, timeout=self.timeout_seconds)
+            metadata['health_check_status_code'] = response.status_code
+            if 200 <= response.status_code < 300:
+                metadata['availability'] = 'available'
+                metadata.pop('health_check_error', None)
+                return True
+
+            metadata.update({
+                'availability': 'unavailable',
+                'health_check_error': f'HTTP {response.status_code}'
+            })
+            return False
+        except requests.RequestException as exc:
+            metadata.update({
+                'availability': 'unavailable',
+                'health_check_error': str(exc)
+            })
+            return False
+        except Exception as exc:
+            metadata.update({
+                'availability': 'unavailable',
+                'health_check_error': str(exc)
+            })
             return False
 
     def _check_ollama_health(self, backend_name: str) -> bool:
@@ -316,7 +431,8 @@ class BackendHealthMonitor:
                     'status': health.status.value,
                     'response_time_ms': health.response_time_ms,
                     'success_rate': health.success_rate,
-                    'uptime': health.uptime_percentage
+                    'uptime': health.uptime_percentage,
+                    'metadata': dict(health.metadata)
                 }
                 for name, health in self._health_state.items()
             }

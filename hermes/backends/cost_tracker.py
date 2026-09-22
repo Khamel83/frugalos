@@ -34,7 +34,7 @@ class BackendCostTracker:
 
     def __init__(self, config: Optional[Config] = None):
         self.config = config or Config()
-        self.db = Database()
+        self.db = Database(self.config)
         self.logger = get_logger('cost_tracker')
 
         # Budget configuration
@@ -47,6 +47,12 @@ class BackendCostTracker:
             'ollama:llama3.1:8b-instruct': {'input': 0, 'output': 0},
             'ollama:qwen2.5-coder:7b': {'input': 0, 'output': 0},
 
+            # UHP/HarnessRouter has no assumed charge. Reported charges are
+            # accepted explicitly by record_execution when present.
+            'uhp': {'input': 0, 'output': 0},
+            'harnessrouter': {'input': 0, 'output': 0},
+            'harness_router': {'input': 0, 'output': 0},
+
             # OpenRouter models (approximate costs)
             'openrouter:anthropic/claude-3.5-sonnet': {'input': 0.3, 'output': 1.5},
             'openrouter:openai/gpt-4': {'input': 0.3, 'output': 0.6},
@@ -57,7 +63,7 @@ class BackendCostTracker:
         self._daily_costs = defaultdict(lambda: defaultdict(float))  # date -> backend -> cost
         self._monthly_costs = defaultdict(lambda: defaultdict(float))  # month -> backend -> cost
         self._request_counts = defaultdict(lambda: defaultdict(int))  # date -> backend -> count
-
+        self._execution_records: List[Dict[str, Any]] = []
         # Load existing costs from database
         self._load_costs_from_db()
 
@@ -110,7 +116,17 @@ class BackendCostTracker:
         backend_name: str,
         input_tokens: int,
         output_tokens: int,
-        job_id: Optional[int] = None
+        job_id: Optional[int] = None,
+        session_id: Optional[str] = None,
+        duration: Optional[float] = None,
+        duration_ms: Optional[float] = None,
+        status: Optional[str] = None,
+        completion_status: Optional[str] = None,
+        usage: Optional[Dict[str, Any]] = None,
+        cost_cents: Optional[float] = None,
+        backend_identity: Optional[str] = None,
+        cost: Optional[float] = None,
+        **metadata
     ) -> float:
         """
         Record cost for a request
@@ -124,6 +140,35 @@ class BackendCostTracker:
         Returns:
             Cost in cents
         """
+        if any(value is not None for value in (
+            session_id,
+            duration,
+            duration_ms,
+            status,
+            completion_status,
+            usage,
+            cost_cents,
+            backend_identity,
+            cost
+        )) or metadata:
+            recorded_usage = dict(usage or {})
+            recorded_usage.setdefault('input_tokens', input_tokens)
+            recorded_usage.setdefault('output_tokens', output_tokens)
+            record = self.record_execution(
+                backend_name=backend_name,
+                session_id=session_id,
+                duration=duration,
+                duration_ms=duration_ms,
+                status=status or completion_status or 'completed',
+                usage=recorded_usage,
+                cost_cents=cost_cents,
+                cost=cost,
+                job_id=job_id,
+                backend_identity=backend_identity,
+                **metadata
+            )
+            return record['cost_cents']
+
         # Calculate cost
         rates = self.cost_rates.get(backend_name, {'input': 0, 'output': 0})
         input_cost = (input_tokens / 1000) * rates['input']
@@ -157,6 +202,129 @@ class BackendCostTracker:
         )
 
         return total_cost
+    def record_execution(
+        self,
+        backend_name: str = 'uhp',
+        session_id: Optional[str] = None,
+        duration: Optional[float] = None,
+        status: str = 'completed',
+        usage: Optional[Dict[str, Any]] = None,
+        cost_cents: Optional[float] = None,
+        job_id: Optional[int] = None,
+        duration_ms: Optional[float] = None,
+        backend_identity: Optional[str] = None,
+        completion_status: Optional[str] = None,
+        cost: Optional[float] = None,
+        backend: Optional[str] = None,
+        **metadata
+    ) -> Dict[str, Any]:
+        """Record one backend execution, including UHP session metadata.
+
+        The tracker never estimates a non-zero UHP charge. A reported charge
+        is used when supplied; otherwise the configured backend rate applies,
+        which is zero for UHP/HarnessRouter.
+        """
+        usage = dict(usage or {})
+        backend_name = backend or backend_name
+        status = completion_status or status
+        duration_value = duration if duration is not None else duration_ms
+
+        input_tokens = usage.get(
+            'input_tokens',
+            usage.get('prompt_tokens', usage.get('input', 0))
+        ) or 0
+        output_tokens = usage.get(
+            'output_tokens',
+            usage.get('completion_tokens', usage.get('output', 0))
+        ) or 0
+
+        reported_cost = cost_cents if cost_cents is not None else cost
+        if reported_cost is None:
+            for key in (
+                'cost_cents',
+                'total_cost_cents',
+                'charged_cents',
+                'cost',
+                'total_cost'
+            ):
+                if usage.get(key) is not None:
+                    reported_cost = usage[key]
+                    break
+        if reported_cost is None and usage.get('cost_dollars') is not None:
+            reported_cost = float(usage['cost_dollars']) * 100
+
+        if reported_cost is None:
+            rates = self.cost_rates.get(backend_name, {'input': 0, 'output': 0})
+            total_cost = (
+                (float(input_tokens) / 1000) * rates['input'] +
+                (float(output_tokens) / 1000) * rates['output']
+            )
+        else:
+            total_cost = max(0.0, float(reported_cost))
+
+        now = datetime.now()
+        today = now.strftime('%Y-%m-%d')
+        month = now.strftime('%Y-%m')
+        self._daily_costs[today][backend_name] += total_cost
+        self._monthly_costs[month][backend_name] += total_cost
+        self._request_counts[today][backend_name] += 1
+
+        if job_id:
+            try:
+                with self.db.get_connection() as conn:
+                    conn.execute("""
+                        UPDATE jobs
+                        SET cost_cents = cost_cents + ?,
+                            execution_time_ms = COALESCE(?, execution_time_ms)
+                        WHERE id = ?
+                    """, (total_cost, duration_ms or duration, job_id))
+                    conn.commit()
+            except Exception as exc:
+                self.logger.error(f"Error recording execution to database: {exc}")
+
+        record = {
+            'backend': backend_identity or backend_name,
+            'backend_name': backend_name,
+            'session_id': session_id,
+            'duration': duration_value,
+            'duration_ms': duration_ms if duration_ms is not None else duration,
+            'status': status,
+            'completion_status': status,
+            'usage': usage,
+            'cost_cents': total_cost,
+            'reported_cost_cents': reported_cost,
+            'job_id': job_id,
+            'recorded_at': now,
+            'metadata': metadata
+        }
+        self._execution_records.append(record)
+        self.logger.debug(
+            f"Recorded {status} execution for {backend_name} "
+            f"(session={session_id}, cost={total_cost:.4f} cents)"
+        )
+        return dict(record)
+
+    def record_uhp_execution(
+        self,
+        backend_name: str = 'uhp',
+        **kwargs
+    ) -> Dict[str, Any]:
+        """Compatibility entry point for HarnessRouter/UHP callers."""
+        return self.record_execution(backend_name=backend_name, **kwargs)
+
+    def get_execution_records(
+        self,
+        backend_name: Optional[str] = None,
+        session_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Return recorded executions, optionally filtered by backend/session."""
+        records = self._execution_records
+        if backend_name is not None:
+            records = [r for r in records if r['backend_name'] == backend_name]
+        if session_id is not None:
+            records = [r for r in records if r['session_id'] == session_id]
+        return [dict(record) for record in records]
+
 
     def get_daily_cost(self, date: Optional[datetime] = None) -> float:
         """Get total cost for a day"""
