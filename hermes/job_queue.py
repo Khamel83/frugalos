@@ -74,6 +74,19 @@ class JobQueue:
         job = Job(id=job_id, idea=idea, priority=priority, metadata=metadata)
         self._queue.put(job)
         logger.info(f"Job {job_id} enqueued: {idea[:100]}...")
+    def cancel_job(self, job_id: int) -> bool:
+        """Cancel the active execution for a Hermes job."""
+        cancelled = self.local_engine.cancel_job(job_id)
+        if cancelled:
+            self.db.update_job_status(
+                job_id,
+                'cancelled',
+                completed_at=time.time(),
+                error_message='Task cancelled',
+            )
+            self.db.create_job_event(job_id, 'job_cancelled', {})
+        return cancelled
+    cancel_task = cancel_job
 
     def _worker_loop(self):
         """Main worker loop"""
@@ -150,6 +163,15 @@ class JobQueue:
                     job.id,
                     **job.metadata
                 )
+                if local_result.cancelled:
+                    self.db.update_job_status(
+                        job.id,
+                        'cancelled',
+                        completed_at=time.time(),
+                        error_message=local_result.error_message,
+                    )
+                    self.db.create_job_event(job.id, 'job_cancelled', {})
+                    return
 
                 if local_result.success:
                     final_result = {

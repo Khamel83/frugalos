@@ -9,6 +9,7 @@ import os
 import tempfile
 import shutil
 import logging
+import threading
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 from dataclasses import dataclass
@@ -29,18 +30,22 @@ class FrugalOSResult:
     execution_time_ms: int = 0
     backend_used: str = None
     model_used: str = None
-    validation_passed: bool = True
     consensus_score: float = 0.0
+    cancelled: bool = False
 
 class LocalExecutionEngine:
     """Local execution engine for AI tasks"""
 
-    def __init__(self, config: Optional[Config] = None):
+    def __init__(self, config: Optional[Config] = None, uhp_backend: Any = None):
         self.config = config or Config()
         self.db = Database()
         self.hermes_config = self.config.get_local_execution_config()
         self.working_dir = Path(self.hermes_config.get('working_dir', 'out'))
         self.timeout = self.hermes_config.get('timeout', 300)
+        self.uhp_backend = uhp_backend
+        self._active_processes: Dict[str, subprocess.Popen] = {}
+        self._cancelled_jobs = set()
+        self._execution_lock = threading.RLock()
 
     def test_local_execution(self) -> bool:
         """Test if local execution capabilities are available"""
@@ -107,6 +112,21 @@ class LocalExecutionEngine:
             Execution result
         """
         start_time = __import__('time').time()
+        if self._is_cancelled(job_id):
+            return self._cancelled_result(job_id, start_time)
+
+        if self.uhp_backend is not None:
+            return self.uhp_backend.execute(
+                idea,
+                job_id,
+                metadata={
+                    'context': context,
+                    'schema': schema,
+                    'budget_cents': budget_cents,
+                    'project': project,
+                    'models': models,
+                },
+            )
 
         try:
             # Create project directory
@@ -140,9 +160,13 @@ class LocalExecutionEngine:
                 text=True,
                 cwd=str(self.working_dir)
             )
+            with self._execution_lock:
+                self._active_processes[str(job_id)] = process
 
             try:
                 stdout, stderr = process.communicate(timeout=self.timeout)
+                if self._is_cancelled(job_id):
+                    return self._cancelled_result(job_id, start_time)
                 execution_time = (__import__('time').time() - start_time) * 1000
 
                 if process.returncode == 0:
@@ -178,6 +202,9 @@ class LocalExecutionEngine:
                     error_message=error_message,
                     execution_time_ms=int((__import__('time').time() - start_time) * 1000)
                 )
+            finally:
+                with self._execution_lock:
+                    self._active_processes.pop(str(job_id), None)
 
         except Exception as e:
             error_message = f"Unexpected error executing locally: {str(e)}"
@@ -188,6 +215,42 @@ class LocalExecutionEngine:
                 error_message=error_message,
                 execution_time_ms=int((__import__('time').time() - start_time) * 1000)
             )
+
+    def cancel_job(self, job_id: Any) -> bool:
+        """Cancel an active UHP or Ollama execution safely."""
+        if self.uhp_backend is not None:
+            cancel = getattr(self.uhp_backend, 'cancel', None)
+            if cancel is None:
+                return False
+            return bool(cancel(job_id))
+
+        key = str(job_id)
+        with self._execution_lock:
+            self._cancelled_jobs.add(key)
+            process = self._active_processes.get(key)
+        if process is None:
+            return True
+        try:
+            process.terminate()
+        except Exception:
+            logger.debug("Failed to terminate local job %s", key, exc_info=True)
+        return True
+    cancel_task = cancel_job
+
+    def _is_cancelled(self, job_id: Any) -> bool:
+        with self._execution_lock:
+            return str(job_id) in self._cancelled_jobs
+
+    def _cancelled_result(self, job_id: Any, started: float) -> FrugalOSResult:
+        with self._execution_lock:
+            self._cancelled_jobs.discard(str(job_id))
+        return FrugalOSResult(
+            success=False,
+            job_id=str(job_id),
+            error_message="Task cancelled",
+            execution_time_ms=int((__import__('time').time() - started) * 1000),
+            cancelled=True,
+        )
 
     def _parse_local_output(self, stdout: str, project_dir: Path) -> Dict[str, Any]:
         """Parse local execution output to extract results and metadata"""
