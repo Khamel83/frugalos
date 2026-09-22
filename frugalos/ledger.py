@@ -62,10 +62,25 @@ class Receipts:
         self.con.commit()
 
     def last(self):
-        cur = self.con.execute("SELECT ts,project,job_id,cost_cents,latency_s,tier,model_path,why FROM receipts ORDER BY id DESC LIMIT 1")
+        cur = self.con.execute(
+            "SELECT ts,project,job_id,cost_cents,latency_s,tier,model_path,why,"
+            "validation_errors,consensus_votes FROM receipts ORDER BY id DESC LIMIT 1"
+        )
         row = cur.fetchone()
-        if not row: return {}
-        keys = ["when","project","job_id","cost_cents","latency_s","tier","model_path","why"]
+        if not row:
+            return {}
+        keys = [
+            "when",
+            "project",
+            "job_id",
+            "cost_cents",
+            "latency_s",
+            "tier",
+            "model_path",
+            "why",
+            "validation_errors",
+            "consensus_votes",
+        ]
         d = dict(zip(keys, row))
         d["when"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(d["when"]))
         return d

@@ -60,6 +60,13 @@ cp .env.example .env
 python run_hermes.py --init-db
 ```
 
+### Agentic Copilot execution
+
+Generic `frugal run` jobs remain local. Select guarded agentic execution explicitly
+with `--executor copilot`; setup, authentication, workspace/tool allowlists,
+privacy and budget gates, cancellation, and failure behavior are documented in
+[COPILOT.md](COPILOT.md).
+
 ### Running Hermes
 
 ```bash

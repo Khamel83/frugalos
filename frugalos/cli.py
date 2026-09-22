@@ -5,41 +5,95 @@ from rich import print
 from rich.table import Table
 from pathlib import Path
 from .runner import run_job
+from .copilot import CopilotError, run_copilot_job
 from .oracle.update import update_oracle_if_needed, load_routing_table
 from .ledger import Receipts
 from .prompts.optimizer import create_optimizer
 
 app = typer.Typer(add_completion=False)
 
+def _csv_values(value: str) -> list[str]:
+    return [item.strip() for item in value.split(",") if item.strip()]
+
 @app.command()
 def run(
     goal: str = typer.Option(..., "--goal", help="Unstructured task goal"),
-    project: str = typer.Option("default", "--project"),
-    context: str | None = typer.Option(None, "--context", help="Path to file/folder"),
-    schema: str | None = typer.Option(None, "--schema", help="JSON schema path"),
-    budget_cents: int = typer.Option(0, "--budget-cents", min=0),
+    project: str = typer.Option("default", "--project", help="Receipt project name"),
+    context: str | None = typer.Option(None, "--context", help="Path to file/folder supplied as context"),
+    schema: str | None = typer.Option(None, "--schema", help="JSON schema path for final output"),
+    budget_cents: int = typer.Option(0, "--budget-cents", min=0, help="Maximum requested spend in cents"),
+    executor: str = typer.Option(
+        "local",
+        "--executor",
+        help="Executor: local (default) or copilot (explicit opt-in; remote budget/policy gates apply)",
+    ),
+    workspace: str | None = typer.Option(
+        None,
+        "--workspace",
+        help="Copilot repository directory; required for --executor copilot",
+    ),
+    tool: str = typer.Option(
+        "",
+        "--tool",
+        help="Copilot tools, comma-separated; each must be enabled by policy",
+    ),
+    allow_file: list[str] = typer.Option(
+        [],
+        "--allow-file",
+        help="Copilot workspace path allowlist; repeat for multiple files/globs",
+    ),
 ):
-    """Run a single job under Suit Mode or with pennies if allowed."""
-    update_oracle_if_needed()
-    job_id = str(uuid.uuid4())[:8]
-    outdir = Path("out") / project / job_id
-    outdir.mkdir(parents=True, exist_ok=True)
+    """Run a local job or explicitly selected Copilot job.
+
+    Copilot requires opt-in, FRUGAL_ALLOW_REMOTE=1, sufficient budget, a
+    transmission-allowed privacy policy, a workspace, and allowlisted files.
+    Planned edits are checked before writing; violations cancel the client and
+    return failure. Provider cancellation is documented in COPILOT.md.
+    """
+    executor = executor.lower()
+    if executor not in {"local", "copilot"}:
+        raise typer.BadParameter("must be local or copilot", param_hint="--executor")
 
     policy_path = Path(__file__).parent / "policy.yaml"
     policy = policy_path.read_text()
-
-    result = run_job(
-        goal=goal,
-        project=project,
-        context_path=context,
-        schema_path=schema,
-        budget_cents=budget_cents,
-        outdir=outdir,
-        policy_yaml=policy,
-    )
+    if executor == "copilot":
+        job_id = str(uuid.uuid4())[:8]
+        outdir = Path("out") / project / job_id
+        outdir.mkdir(parents=True, exist_ok=True)
+        try:
+            result = run_copilot_job(
+                goal=goal,
+                project=project,
+                context_path=context,
+                schema_path=schema,
+                budget_cents=budget_cents,
+                outdir=outdir,
+                policy_yaml=policy,
+                workspace=workspace,
+                tools=_csv_values(tool),
+                allow_files=allow_file,
+            )
+        except CopilotError as exc:
+            print(f"[red]Copilot rejected:[/red] {exc}")
+            raise typer.Exit(code=1)
+    else:
+        update_oracle_if_needed()
+        job_id = str(uuid.uuid4())[:8]
+        outdir = Path("out") / project / job_id
+        outdir.mkdir(parents=True, exist_ok=True)
+        result = run_job(
+            goal=goal,
+            project=project,
+            context_path=context,
+            schema_path=schema,
+            budget_cents=budget_cents,
+            outdir=outdir,
+            policy_yaml=policy,
+        )
     print(f"[bold green]Result:[/bold green] {result['summary']}")
     print(f"[dim]Artifact:[/dim] {result['artifact_path']}")
     print(f"[dim]Receipt:[/dim]  {result['receipt_path']}")
+
 
 @app.command()
 def receipts(project: str = typer.Option("default", "--project")):

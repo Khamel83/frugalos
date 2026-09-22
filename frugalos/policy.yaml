@@ -16,6 +16,15 @@ privacy:
 budgets:
   default_project_cents: 0
   min_remote_cent: 1
+# Agentic Copilot is opt-in and always subject to the remote/privacy gates.
+agentic:
+  copilot:
+    enabled: false
+    allow_remote: true
+    min_budget_cents: 1
+    privacy_level: P1
+    allowed_tools: [read, edit]
+    allowed_files: []
 
 # Prompt optimization configuration (local-first, cost-conscious)
 prompts:
